@@ -7,6 +7,7 @@ from typing import Iterable, Mapping
 
 from charging_rec_feats.battery_norm_encoder.contracts import (
     EncodedStationFeatures,
+    FallbackNormReference,
     NormEncoderConfig,
     OodAlert,
     WelfordMetricState,
@@ -71,6 +72,48 @@ class WelfordNormEncoder:
 
     def stats_snapshot(self) -> dict[str, WelfordMetricState]:
         return {name: acc.snapshot() for name, acc in sorted(self._accumulators.items())}
+
+    def fallback_reference(self, source_tag: str = "realtime_welford") -> FallbackNormReference:
+        """Expose the fitted Welford scale as the shared fallback normalization mapping."""
+        return FallbackNormReference.from_encoder(
+            self._config, self.stats_snapshot(), source_tag=source_tag
+        )
+
+    def encode_metric_row(
+        self,
+        metrics: Mapping[str, float],
+        reference: FallbackNormReference | None = None,
+        station_id: str = "fallback",
+    ) -> tuple[dict[str, float], tuple[str, ...]]:
+        """Standardize an arbitrary metric row (e.g. zone baseline) on the live Welford scale.
+
+        Uses the same mean/std reference, zero-variance guard (finite 0.0) and z-clamp range as
+        ``encode_station`` so fallback and live stations share one comparable normalized space.
+        Does not mutate the fitted reference statistics.
+        """
+        ref = reference or self.fallback_reference()
+        normalized: dict[str, float] = {}
+        zero_var_fields: list[str] = []
+        for name in sorted(metrics):
+            raw_val = float(metrics[name])
+            if not math.isfinite(raw_val):
+                normalized[name] = 0.0
+                zero_var_fields.append(name)
+                continue
+            state = ref.stats_by_feature.get(name)
+            if (
+                state is None
+                or state.count < ref.min_samples_for_std
+                or state.variance <= ref.min_variance_floor
+                or state.std <= math.sqrt(ref.min_variance_floor)
+            ):
+                zero_var_fields.append(name)
+                normalized[name] = 0.0
+                continue
+            raw_z = (raw_val - state.mean) / state.std
+            clamped = max(ref.z_clamp_min, min(ref.z_clamp_max, raw_z))
+            normalized[name] = round(clamped if math.isfinite(clamped) else 0.0, 6)
+        return normalized, tuple(zero_var_fields)
 
     def encode_station(
         self,

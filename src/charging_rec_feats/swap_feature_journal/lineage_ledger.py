@@ -132,6 +132,24 @@ class LineageLedger:
             )
         )
 
+        # Check 5: Fallback tiers must enter ranking through the same Welford scale as live
+        # stations; a hardcoded heuristic scale would make fallback vs live ordering incomparable.
+        off_scale: list[str] = []
+        for sid, feat in sorted(resolved_map.items()):
+            if feat.used_fallback and feat.norm_scale_tag != "realtime_welford":
+                off_scale.append(f"{sid}:{feat.norm_scale_tag}")
+        checks.append(
+            ReconciliationCheck(
+                check_name="fallback_scale_alignment",
+                passed=len(off_scale) == 0,
+                detail=(
+                    "all fallback tiers normalized on the realtime Welford scale"
+                    if not off_scale
+                    else f"fallback stations on incomparable scale: {', '.join(off_scale[:5])}"
+                ),
+            )
+        )
+
         tier_breakdown: dict[str, int] = {}
         fallback_count = 0
         for feat in resolved_map.values():

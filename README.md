@@ -12,7 +12,7 @@
 - `src/charging_rec_feats/station_schema_evolver/`：M2 WAL CAS 乐观锁算子世代演进与旧版遥测无损桥接
 - `src/charging_rec_feats/leakage_time_fence/`：M3 严格点时序未来事件隔离与空事件桶安全处理
 - `src/charging_rec_feats/battery_norm_encoder/`：M4 Welford 零方差防除零标准化与 OOD 异常队列拒识告警
-- `src/charging_rec_feats/zone_baseline_backup/`：M5 站点离线与新站冷启四级片区基线回退
+- `src/charging_rec_feats/zone_baseline_backup/`：M5 站点离线与新站冷启四级片区基线回退（兜底特征复用实时 Welford 同一归一化尺度、L1 快照时效/越界闸门、层级置信严格递减构建期校验）
 - `src/charging_rec_feats/edge_cache_validator/`：M6 算子世代与超参摘要绑定的边缘缓存失效与重算门控
 - `src/charging_rec_feats/swap_feature_journal/`：M7 特征批血缘审计落盘、原子 JSON 导出与零泄漏对账
 - `src/charging_rec_feats/cli.py`：命令行工具（`demo` / `degraded` / `build-features` / `evolve-schema` / `journal-history`）

@@ -56,6 +56,27 @@ core.swap_wal_db (SQLite WAL + 原子 JSON 落盘)
 | L3 | `L3_ZONE_ALLDAY` | 同城市片区全天历史均值基线 | `0.55` |
 | L4 | `L4_CITY_CONSERVATIVE` | 全市保守默认换电特征基线 | `0.35` |
 
+### 4.1 兜底归一化尺度一致性（强制）
+
+- L1–L4 兜底基线指标**禁止**使用写死的城市中心/尺度独立归一化；必须先经与 L0 实时站完全相同的 Welford `(mean, std)` 尺度映射、零方差保护（有限 `0.0`）与同一 `z_clamp_range` 裁剪，再进入引导排序。
+- 归一化尺度由 `battery_norm_encoder` 拟合的实时参考分布导出为 `FallbackNormReference`，在构建入口（`SwapFeaturePipeline.build_feature_batch`）注入 `zone_baseline_backup`；兜底站与活站指标值相同时，归一化特征向量必须逐位一致。
+- 每个解析结果以 `norm_scale_tag` 审计实际使用的尺度：在线路径为 `realtime_welford`；仅当调用方未提供参考分布时才回退到显式标记的 `legacy_city_heuristic` 兜底，该状态会被血缘对账 `fallback_scale_alignment` 检查拦截。
+- 兜底就绪分与实时站共用同一 readiness logit 公式，最终 `recommendation_score = readiness × 层级置信度`，保证跨层级排位可比。
+
+### 4.2 L1 自身历史快照资格闸门
+
+过旧或越界的历史健康值不得充当一级兜底，命中任一条件即跳过 L1 并级联 L2 起，同时在 `fallback_reasons` 登记原因：
+
+- `recent_snapshot_stale`：快照时间距决策时刻超过 `recent_snapshot_max_age_sec`（默认 259200 秒/72 小时）；
+- `recent_snapshot_age_unknown`：快照时间戳与心跳均缺失，时效无法证明；
+- `recent_snapshot_metrics_out_of_bounds`：任一指标非有限值或违反 SPEC 2.1 物理边界；
+- 新投运站（`is_new_station`）天然不具备可信自身历史，一律不进入 L1。
+
+### 4.3 置信折价次序校验（构建入口强制）
+
+- 置信度必须沿 `L0 > L1 > L2 > L3 > L4` **严格递减**，且每层取值在 `(0.0, 1.0]`。
+- `zone_fallback.confidence_by_tier` 覆盖配置必须包含全部五个层级；次序破坏、等值相邻、缺级或越界时，`FallbackPolicyConfig.from_policy` 抛出 `FallbackPolicyError`，管线/CLI/HTTP 构建入口直接拒绝，不产出排序结果。
+
 ## 5. SQLite WAL 持久化表结构与 HTTP 契约
 
 ### 5.1 WAL 数据表

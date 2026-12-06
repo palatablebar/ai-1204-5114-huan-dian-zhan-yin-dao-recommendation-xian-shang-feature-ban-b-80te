@@ -97,8 +97,14 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]]:
 
     if not args.db_path:
         with tempfile.TemporaryDirectory(prefix="swap_feats_cmd_") as tmpdir:
-            return _execute_persistent_command(args, Path(tmpdir) / "state.sqlite3")
-    return _execute_persistent_command(args, Path(args.db_path))
+            try:
+                return _execute_persistent_command(args, Path(tmpdir) / "state.sqlite3")
+            except ValueError as exc:
+                return 1, {"error": str(exc)}
+    try:
+        return _execute_persistent_command(args, Path(args.db_path))
+    except ValueError as exc:
+        return 1, {"error": str(exc)}
 
 
 def _execute_persistent_command(args: argparse.Namespace, db_path: Path) -> tuple[int, dict[str, Any]]:

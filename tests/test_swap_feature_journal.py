@@ -35,6 +35,7 @@ class TestSwapFeatureJournal(unittest.TestCase):
         tier: str = "L0_REALTIME",
         used_fallback: bool = False,
         score: float = 0.75,
+        norm_scale_tag: str = "realtime_welford",
     ) -> ResolvedStationFeature:
         return ResolvedStationFeature(
             station_id=station_id,
@@ -51,6 +52,7 @@ class TestSwapFeatureJournal(unittest.TestCase):
             normalized_features={"full_charged_bays": 0.4, "queue_wait_sec": -0.2},
             recommendation_score=score,
             baseline_source_tag=f"live:{station_id}:g{gen}",
+            norm_scale_tag=norm_scale_tag,
         )
 
     def _fence_clean(self, snapshot):
@@ -83,7 +85,7 @@ class TestSwapFeatureJournal(unittest.TestCase):
             snapshot=snapshot,
         )
 
-    def test_reconcile_clean_batch_passes_all_four_checks_and_exports_atomically(self) -> None:
+    def test_reconcile_clean_batch_passes_all_checks_and_exports_atomically(self) -> None:
         snap = self.schema_svc.current_snapshot()
         fence = self._fence_clean(snap)
         resolved = {
@@ -119,6 +121,8 @@ class TestSwapFeatureJournal(unittest.TestCase):
         self.assertTrue(Path(rec.export_path).is_file())
         # No stray .tmp files left after atomic os.replace.
         self.assertEqual(list(export_dir.glob("*.tmp")), [])
+        scale_chk = next(c for c in report.checks if c.check_name == "fallback_scale_alignment")
+        self.assertTrue(scale_chk.passed)
 
     def test_verify_export_succeeds_and_detects_tampering(self) -> None:
         snap = self.schema_svc.current_snapshot()
@@ -210,6 +214,34 @@ class TestSwapFeatureJournal(unittest.TestCase):
         self.assertFalse(report.reconciled_ok)
         chk = next(c for c in report.checks if c.check_name == "finite_output_guarantee")
         self.assertFalse(chk.passed)
+
+    def test_reconcile_flags_fallback_station_on_incomparable_hardcoded_scale(self) -> None:
+        snap = self.schema_svc.current_snapshot()
+        fence = self._fence_clean(snap)
+        bad_fallback = self._resolved(
+            "ST-01",
+            snap.generation,
+            snap.param_digest,
+            tier="L2_ZONE_TIMESLOT",
+            used_fallback=True,
+            norm_scale_tag="legacy_city_heuristic",
+        )
+        _, report = self.journal_svc.record_reconciled_batch(
+            batch_id="lot-scale",
+            request_ts=2000,
+            window_start=1100,
+            window_end=2000,
+            snapshot=snap,
+            fence_report=fence,
+            resolved_map={"ST-01": bad_fallback},
+            cache_decisions={},
+            ood_rejected_station_ids=set(),
+            recorded_at=2000,
+        )
+        self.assertFalse(report.reconciled_ok)
+        chk = next(c for c in report.checks if c.check_name == "fallback_scale_alignment")
+        self.assertFalse(chk.passed)
+        self.assertIn("legacy_city_heuristic", chk.detail)
 
     def test_list_recent_batches_returns_wal_persisted_entries_in_reverse_order(self) -> None:
         snap = self.schema_svc.current_snapshot()

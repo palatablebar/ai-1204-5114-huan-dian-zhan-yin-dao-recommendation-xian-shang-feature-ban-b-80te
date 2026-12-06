@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
-from charging_rec_feats.battery_norm_encoder.contracts import EncodedStationFeatures
+from charging_rec_feats.battery_norm_encoder.contracts import (
+    EncodedStationFeatures,
+    FallbackNormReference,
+)
 from charging_rec_feats.station_schema_evolver.contracts import SchemaGenerationSnapshot
 from charging_rec_feats.swap_event_window.contracts import StationWindowFeatures
 from charging_rec_feats.zone_baseline_backup.baseline_resolver import ZoneBaselineResolver
@@ -17,6 +20,11 @@ from charging_rec_feats.zone_baseline_backup.contracts import (
     ZoneBaselineProfile,
 )
 
+FallbackNormalizer = Callable[
+    [Mapping[str, float], FallbackNormReference],
+    tuple[dict[str, float], tuple[str, ...]],
+]
+
 
 class ZoneBaselineBackupService:
     """Provides zone-aware multi-tier fallback features for new, offline, or OOD stations."""
@@ -25,9 +33,28 @@ class ZoneBaselineBackupService:
         self,
         policy: dict[str, Any] | None = None,
         profiles: Iterable[ZoneBaselineProfile] = (),
+        norm_reference: FallbackNormReference | None = None,
+        fallback_normalizer: FallbackNormalizer | None = None,
     ) -> None:
         self._config = FallbackPolicyConfig.from_policy(policy)
-        self._resolver = ZoneBaselineResolver(self._config, profiles=profiles)
+        self._resolver = ZoneBaselineResolver(
+            self._config,
+            profiles=profiles,
+            norm_reference=norm_reference,
+            fallback_normalizer=fallback_normalizer,
+        )
+
+    @property
+    def config(self) -> FallbackPolicyConfig:
+        return self._config
+
+    def attach_norm_scale(
+        self,
+        norm_reference: FallbackNormReference,
+        fallback_normalizer: FallbackNormalizer,
+    ) -> None:
+        """Bind the live Welford scale mapping so fallback tiers enter ranking on a comparable scale."""
+        self._resolver.attach_norm_scale(norm_reference, fallback_normalizer)
 
     def load_profiles_from_file(self, path: str | Path) -> int:
         """Load zone baseline profiles from a JSON file and return count loaded."""

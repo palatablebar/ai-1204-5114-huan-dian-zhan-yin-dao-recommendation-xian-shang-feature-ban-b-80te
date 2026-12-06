@@ -16,6 +16,7 @@
       "is_new_station": false,
       "is_offline": true,
       "last_heartbeat_ts": 1764840000,
+      "recent_snapshot_ts": 1764839800,
       "recent_healthy_metrics": {
         "full_charged_bays": 9.0,
         "queue_length": 2.0,

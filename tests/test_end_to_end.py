@@ -262,6 +262,80 @@ class TestEndToEndPipeline(unittest.TestCase):
         self.assertEqual(r1["recommendations"], r2["recommendations"])
         self.assertEqual(r1["lineage"]["payload_digest"], r2["lineage"]["payload_digest"])
 
+    def test_fallback_stations_share_live_welford_scale_in_build_entry(self) -> None:
+        """Fallback tiers must enter ranking via the same Welford scale as live stations."""
+        payload = json.loads(self.degraded_path.read_text(encoding="utf-8"))
+        pipeline = SwapFeaturePipeline(db_path=self.tmp_dir / "scale.sqlite3")
+        result = pipeline.build_feature_batch(payload, use_cache=False, export=False)
+        for rec in result["recommendations"]:
+            self.assertEqual(rec["norm_scale_tag"], "realtime_welford")
+
+        # A live station and a fallback station whose effective metrics coincide must project
+        # identical normalized feature vectors, proving scale comparability across tiers.
+        shared_metrics = {
+            "full_charged_bays": 9.0,
+            "queue_length": 2.0,
+            "queue_wait_sec": 210.0,
+            "swap_cycle_sec": 225.0,
+            "pack_soh_ratio": 0.93,
+            "grid_load_kw": 380.0,
+        }
+        ref = pipeline.norm_service.fallback_reference()
+        direct_norm, _ = pipeline.norm_service.encode_fallback_metrics(shared_metrics, ref)
+        offline = next(
+            r for r in result["recommendations"] if r["station_id"] == "ST-HD-OFFLINE"
+        )
+        self.assertEqual(offline["serving_tier"], "L1_STATION_RECENT")
+        self.assertEqual(offline["normalized_features"], direct_norm)
+
+    def test_stale_l1_snapshot_cascades_past_recent_tier_in_build_entry(self) -> None:
+        """A too-old own-history snapshot must never act as the first-level fallback."""
+        payload = json.loads(self.degraded_path.read_text(encoding="utf-8"))
+        for station in payload["stations"]:
+            if station["station_id"] == "ST-HD-OFFLINE":
+                station["recent_snapshot_ts"] = payload["request_ts"] - 4 * 24 * 3600
+        pipeline = SwapFeaturePipeline(db_path=self.tmp_dir / "stale_l1.sqlite3")
+        result = pipeline.build_feature_batch(payload, use_cache=False, export=False)
+        offline = next(
+            r for r in result["recommendations"] if r["station_id"] == "ST-HD-OFFLINE"
+        )
+        self.assertNotEqual(offline["serving_tier"], "L1_STATION_RECENT")
+        self.assertIn("recent_snapshot_stale", offline["fallback_reasons"])
+
+    def test_build_entry_rejects_broken_tier_confidence_order(self) -> None:
+        """Config that breaks strictly decreasing tier confidence must be refused at build entry."""
+        from charging_rec_feats.zone_baseline_backup import FallbackPolicyError
+
+        bad_policy = self.tmp_dir / "bad_policy.json"
+        policy = json.loads(
+            (PROJECT_ROOT / "configs" / "swap_feature_policy.json").read_text(encoding="utf-8")
+        )
+        policy["zone_fallback"]["confidence_by_tier"]["L1_STATION_RECENT"] = 1.0
+        bad_policy.write_text(json.dumps(policy), encoding="utf-8")
+
+        # Direct pipeline construction (shared by CLI and HTTP build entries) refuses the policy.
+        with self.assertRaises(FallbackPolicyError) as ctx:
+            SwapFeaturePipeline(
+                db_path=self.tmp_dir / "bad_policy_wal.sqlite3",
+                policy_path=bad_policy,
+            )
+        self.assertIn("strictly decay", str(ctx.exception))
+
+        # The CLI build entry surfaces the same refusal instead of serving a distorted ranking.
+        code, output = run_cli(
+            [
+                "--db-path",
+                str(self.tmp_dir / "bad_policy_cli.sqlite3"),
+                "--policy-path",
+                str(bad_policy),
+                "build-features",
+                "--input",
+                str(self.normal_path),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("strictly decay", output["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

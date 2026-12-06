@@ -6,6 +6,7 @@ from typing import Any, Iterable, Mapping
 
 from charging_rec_feats.battery_norm_encoder.contracts import (
     EncodedStationFeatures,
+    FallbackNormReference,
     NormEncoderConfig,
     WelfordMetricState,
 )
@@ -44,6 +45,21 @@ class BatteryNormEncoderService:
     def stats_snapshot(self) -> dict[str, WelfordMetricState]:
         """Return immutable Welford state snapshot for inspection or audit."""
         return self._encoder.stats_snapshot()
+
+    def fallback_reference(self, source_tag: str = "realtime_welford") -> FallbackNormReference:
+        """Return the shared Welford scale mapping used to normalize fallback baseline metrics."""
+        return self._encoder.fallback_reference(source_tag=source_tag)
+
+    def encode_fallback_metrics(
+        self,
+        metrics: Mapping[str, float],
+        reference: FallbackNormReference | None = None,
+        station_id: str = "fallback",
+    ) -> tuple[dict[str, float], tuple[str, ...]]:
+        """Normalize zone/city fallback metrics on the exact same scale as live stations."""
+        return self._encoder.encode_metric_row(
+            metrics, reference=reference, station_id=station_id
+        )
 
     def encode_station(
         self,

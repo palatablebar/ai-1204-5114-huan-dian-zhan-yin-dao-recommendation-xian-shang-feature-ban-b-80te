@@ -110,6 +110,15 @@ class SwapFeaturePipeline:
         if ref_rows:
             self.norm_service.fit_reference(ref_rows)
 
+        # Zone fallback metrics must pass through the exact same Welford scale mapping as live
+        # stations before entering guidance ranking; otherwise fallback vs live ordering is
+        # computed on incomparable scales and becomes meaningless.
+        fallback_reference = self.norm_service.fallback_reference()
+        self.fallback_service.attach_norm_scale(
+            norm_reference=fallback_reference,
+            fallback_normalizer=self.norm_service.encode_fallback_metrics,
+        )
+
         stations_raw = payload.get("stations") or []
         station_zones: dict[str, str] = {}
         health_map: dict[str, StationHealthContext] = {}
@@ -126,6 +135,11 @@ class SwapFeaturePipeline:
                     None if item.get("last_heartbeat_ts") is None else int(item["last_heartbeat_ts"])
                 ),
                 recent_healthy_metrics=item.get("recent_healthy_metrics"),
+                recent_snapshot_ts=(
+                    None
+                    if item.get("recent_snapshot_ts") is None
+                    else int(item["recent_snapshot_ts"])
+                ),
             )
 
         raw_events = payload.get("events") or []
@@ -189,6 +203,7 @@ class SwapFeaturePipeline:
                     normalized_features={k: float(v) for k, v in cached["normalized_features"].items()},
                     recommendation_score=float(cached["recommendation_score"]),
                     baseline_source_tag=str(cached["baseline_source_tag"]),
+                    norm_scale_tag=str(cached.get("norm_scale_tag", "realtime_welford")),
                 )
             else:
                 resolved = self.fallback_service.resolve_station(

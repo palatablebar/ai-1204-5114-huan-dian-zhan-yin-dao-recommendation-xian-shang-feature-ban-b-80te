@@ -68,6 +68,39 @@ class WelfordMetricState:
 
 
 @dataclass(frozen=True)
+class FallbackNormReference:
+    """Shared normalization scale mapping used by both live stations and zone fallback tiers.
+
+    Fallback baseline metrics must pass through the exact same Welford mean/std scale and z-clamp
+    range as realtime telemetry; otherwise fallback stations and live stations are ranked on
+    incomparable scales and the ordering becomes meaningless.
+    """
+
+    stats_by_feature: dict[str, WelfordMetricState]
+    z_clamp_min: float
+    z_clamp_max: float
+    min_variance_floor: float
+    min_samples_for_std: int
+    source_tag: str = "realtime_welford"
+
+    @classmethod
+    def from_encoder(
+        cls,
+        encoder_config: "NormEncoderConfig",
+        stats: dict[str, WelfordMetricState],
+        source_tag: str = "realtime_welford",
+    ) -> "FallbackNormReference":
+        return cls(
+            stats_by_feature=dict(stats),
+            z_clamp_min=encoder_config.z_clamp_min,
+            z_clamp_max=encoder_config.z_clamp_max,
+            min_variance_floor=encoder_config.min_variance_floor,
+            min_samples_for_std=encoder_config.min_samples_for_std,
+            source_tag=source_tag,
+        )
+
+
+@dataclass(frozen=True)
 class OodAlert:
     """Alert emitted when a station metric violates physical bounds or statistical OOD limits."""
 

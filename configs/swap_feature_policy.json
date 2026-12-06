@@ -31,6 +31,7 @@
   "zone_fallback": {
     "stale_heartbeat_sec": 600,
     "min_station_events": 1,
+    "recent_snapshot_max_age_sec": 259200,
     "confidence_by_tier": {
       "L0_REALTIME": 1.0,
       "L1_STATION_RECENT": 0.85,

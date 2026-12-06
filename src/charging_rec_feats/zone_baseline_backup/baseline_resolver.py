@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import datetime
 import math
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
-from charging_rec_feats.battery_norm_encoder.contracts import EncodedStationFeatures
+from charging_rec_feats.battery_norm_encoder.contracts import (
+    DEFAULT_PHYSICAL_BOUNDS,
+    EncodedStationFeatures,
+    FallbackNormReference,
+)
 from charging_rec_feats.station_schema_evolver.contracts import SchemaGenerationSnapshot
 from charging_rec_feats.swap_event_window.contracts import StationWindowFeatures
 from charging_rec_feats.zone_baseline_backup.contracts import (
@@ -20,6 +24,15 @@ from charging_rec_feats.zone_baseline_backup.contracts import (
     StationHealthContext,
     ZoneBaselineProfile,
 )
+
+# Normalizer injected by the pipeline: maps an arbitrary metric row onto the live Welford scale.
+FallbackNormalizer = Callable[
+    [Mapping[str, float], FallbackNormReference],
+    tuple[dict[str, float], tuple[str, ...]],
+]
+
+LEGACY_SCALE_TAG = "legacy_city_heuristic"
+REALTIME_SCALE_TAG = "realtime_welford"
 
 
 def extract_time_slot(request_ts: int, tz_offset_hours: int = 8) -> tuple[int, str]:
@@ -37,11 +50,24 @@ class ZoneBaselineResolver:
         self,
         config: FallbackPolicyConfig,
         profiles: Iterable[ZoneBaselineProfile] = (),
+        norm_reference: FallbackNormReference | None = None,
+        fallback_normalizer: FallbackNormalizer | None = None,
     ) -> None:
         self._config = config
+        self._norm_reference = norm_reference
+        self._fallback_normalizer = fallback_normalizer
         self._timeslot_index: dict[tuple[str, int, str], ZoneBaselineProfile] = {}
         self._allday_index: dict[str, ZoneBaselineProfile] = {}
         self.register_profiles(profiles)
+
+    def attach_norm_scale(
+        self,
+        norm_reference: FallbackNormReference | None,
+        fallback_normalizer: FallbackNormalizer | None,
+    ) -> None:
+        """Bind the live Welford scale mapping so fallback tiers normalize on the same scale."""
+        self._norm_reference = norm_reference
+        self._fallback_normalizer = fallback_normalizer
 
     def register_profiles(self, profiles: Iterable[ZoneBaselineProfile]) -> None:
         """Index zone timeslot and all-day baselines deterministically."""
@@ -139,16 +165,17 @@ class ZoneBaselineResolver:
                 normalized_features=dict(encoded_features.normalized_features),
                 recommendation_score=rec_score,
                 baseline_source_tag=f"live:{window_features.station_id}:g{snapshot.generation}",
+                norm_scale_tag=REALTIME_SCALE_TAG,
             )
 
-        tier, metrics, source_tag = self._select_fallback_tier(
+        tier, metrics, source_tag, rejected_reasons = self._select_fallback_tier(
             zone_id=window_features.zone_id,
             request_ts=request_ts,
             health=health,
         )
-        conf = float(self._config.confidence_by_tier.get(tier, 0.35))
-        synth_norm = self._synthesize_fallback_norm(metrics)
-        base_readiness = self._baseline_readiness(metrics)
+        all_reasons = tuple(reasons) + tuple(rejected_reasons)
+        conf = float(self._config.confidence_by_tier[tier])
+        synth_norm, scale_tag, base_readiness = self._project_fallback(metrics)
         rec_score = round(base_readiness * conf, 6)
 
         return ResolvedStationFeature(
@@ -160,12 +187,13 @@ class ZoneBaselineResolver:
             param_digest=snapshot.param_digest,
             serving_tier=tier,
             used_fallback=True,
-            fallback_reasons=reasons,
+            fallback_reasons=all_reasons,
             confidence=conf,
             effective_metrics=metrics,
             normalized_features=synth_norm,
             recommendation_score=rec_score,
             baseline_source_tag=f"{source_tag}:g{snapshot.generation}",
+            norm_scale_tag=scale_tag,
         )
 
     def _select_fallback_tier(
@@ -173,18 +201,29 @@ class ZoneBaselineResolver:
         zone_id: str,
         request_ts: int,
         health: StationHealthContext | None,
-    ) -> tuple[str, dict[str, float], str]:
+    ) -> tuple[str, dict[str, float], str, tuple[str, ...]]:
+        rejected: list[str] = []
+
         # Tier 1: Station own recent healthy metrics (not eligible for newly commissioned stations).
+        l1_ok, l1_reasons = self._validate_recent_health(health, request_ts)
         if (
             health is not None
             and not health.is_new_station
+            and l1_ok
             and health.recent_healthy_metrics
         ):
             return (
                 TIER_STATION_RECENT,
-                {k: round(float(v), 6) for k, v in sorted(health.recent_healthy_metrics.items())},
+                {
+                    k: round(float(v), 6)
+                    for k, v in sorted(health.recent_healthy_metrics.items())
+                },
                 f"station_recent:{health.station_id}",
+                (),
             )
+        if health is not None and health.recent_healthy_metrics and not health.is_new_station:
+            # Own history existed but failed the freshness/bounds gate; record why L1 was skipped.
+            rejected.extend(l1_reasons)
 
         hour_slot, day_type = extract_time_slot(request_ts)
 
@@ -195,6 +234,7 @@ class ZoneBaselineResolver:
                 TIER_ZONE_TIMESLOT,
                 dict(slot_profile.metrics),
                 f"zone_slot:{zone_id}:h{hour_slot:02d}:{day_type}",
+                tuple(rejected),
             )
 
         # Tier 2b: Nearest hour slot within +-1 hour in same zone & day_type.
@@ -206,6 +246,7 @@ class ZoneBaselineResolver:
                     TIER_ZONE_TIMESLOT,
                     dict(neighbor.metrics),
                     f"zone_slot_adj:{zone_id}:h{neighbor_hour:02d}:{day_type}",
+                    tuple(rejected),
                 )
 
         # Tier 3: Same urban zone all-day aggregated baseline.
@@ -215,6 +256,7 @@ class ZoneBaselineResolver:
                 TIER_ZONE_ALLDAY,
                 dict(allday_profile.metrics),
                 f"zone_allday:{zone_id}",
+                tuple(rejected),
             )
 
         # Tier 4: City-wide conservative fallback baseline.
@@ -222,10 +264,72 @@ class ZoneBaselineResolver:
             TIER_CITY_CONSERVATIVE,
             dict(self._config.city_conservative_defaults),
             "city_conservative:default",
+            tuple(rejected),
         )
 
-    def _synthesize_fallback_norm(self, metrics: Mapping[str, float]) -> dict[str, float]:
-        """Express fallback metrics relative to city conservative center in bounded [-2, 2]."""
+    def _validate_recent_health(
+        self,
+        health: StationHealthContext | None,
+        request_ts: int,
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Gate L1: stale or out-of-bounds historical health must never serve as first fallback."""
+        if health is None or not health.recent_healthy_metrics:
+            return False, ()
+        reasons: list[str] = []
+        metrics = health.recent_healthy_metrics
+
+        for key, raw_val in sorted(metrics.items()):
+            val = float(raw_val)
+            if not math.isfinite(val):
+                reasons.append("recent_snapshot_non_finite")
+                break
+            bounds = DEFAULT_PHYSICAL_BOUNDS.get(key)
+            if bounds is not None and not (bounds[0] <= val <= bounds[1]):
+                reasons.append("recent_snapshot_metrics_out_of_bounds")
+                break
+
+        snapshot_ts = health.recent_snapshot_ts
+        if snapshot_ts is None:
+            snapshot_ts = health.last_heartbeat_ts
+        if snapshot_ts is None:
+            reasons.append("recent_snapshot_age_unknown")
+        elif (request_ts - int(snapshot_ts)) > self._config.recent_snapshot_max_age_sec:
+            reasons.append("recent_snapshot_stale")
+
+        return (not reasons), tuple(reasons)
+
+    def _project_fallback(
+        self,
+        metrics: Mapping[str, float],
+    ) -> tuple[dict[str, float], str, float]:
+        """Project fallback metrics onto the live normalization scale and derive readiness.
+
+        When the live Welford reference is attached (the serving path), fallback metrics are
+        standardized through exactly the same mean/std scale, zero-variance guard and z-clamp
+        range as realtime stations, and readiness uses the same logit formula. The legacy
+        hardcoded city-center mapping remains only as a backstop for callers without a reference.
+        """
+        if self._norm_reference is not None and self._fallback_normalizer is not None:
+            normalized, _zero_var = self._fallback_normalizer(metrics, self._norm_reference)
+            readiness = self._shared_readiness(normalized)
+            return normalized, str(self._norm_reference.source_tag), readiness
+        legacy_norm = self._synthesize_fallback_norm_legacy(metrics)
+        legacy_readiness = self._baseline_readiness(metrics)
+        return legacy_norm, LEGACY_SCALE_TAG, legacy_readiness
+
+    @staticmethod
+    def _shared_readiness(normalized: Mapping[str, float]) -> float:
+        """Same bounded [0, 1] readiness logit as WelfordNormEncoder for live stations."""
+        bays_z = float(normalized.get("full_charged_bays", 0.0))
+        soh_z = float(normalized.get("pack_soh_ratio", 0.0))
+        queue_z = float(normalized.get("queue_length", 0.0))
+        wait_z = float(normalized.get("queue_wait_sec", 0.0))
+        logit = (0.45 * bays_z) + (0.15 * soh_z) - (0.35 * queue_z) - (0.40 * wait_z)
+        logit = max(-20.0, min(20.0, logit))
+        return round(1.0 / (1.0 + math.exp(-logit)), 6)
+
+    def _synthesize_fallback_norm_legacy(self, metrics: Mapping[str, float]) -> dict[str, float]:
+        """Deprecated backstop: express fallback metrics relative to a hardcoded city center."""
         center = self._config.city_conservative_defaults
         scales = {
             "full_charged_bays": 4.0,
